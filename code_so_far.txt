@@ -1,0 +1,1435 @@
+#### Step 1: Load Stuff ####
+# ____________________________________________________________________________
+# Student Retention Prediction & Intervention Dashboard
+# Using OULAD dataset with Classification ML + Survival Analysis
+# ____________________________________________________________________________
+# This project builds an interactive Shiny app that predicts:
+#   1. WHO will drop out (classification model)
+#   2. WHEN they might drop out (survival analysis)
+#   3. WHAT interventions to recommend
+# ____________________________________________________________________________
+# Dataset: Open University Learning Analytics Dataset (OULAD)
+# - 32,593 students across 22 module-presentations (7 unique modules)
+# - 4 STEM modules (CCC, DDD, EEE, FFF) + 3 Social Sciences (AAA, BBB, GGG)
+# - Data from 2013-2014 academic years
+# ____________________________________________________________________________
+
+# Load core libraries ________________________________________________________
+library(tidyverse)       # For data manipulation (dplyr, ggplot2, etc.)
+library(tidymodels)      # For machine learning workflow (recipes, parsnip, etc.)
+library(survival)        # For survival analysis (Cox models, Kaplan-Meier)
+library(survminer)       # For survival curve visualization
+library(randomForestSRC) # For Random Survival Forests (ML-based survival)
+
+# Set seed for reproducibility _______________________________________________
+set.seed(123)
+
+# Load OULAD data files ______________________________________________________
+# OULAD = Open University Learning Analytics Dataset
+# Download from: https://analyse.kmi.open.ac.uk/open_dataset
+# Place CSV files in a "data/" subdirectory in your project folder
+
+studentInfo <- read_csv("data/studentInfo.csv")                # 32,593 students - demographics & final outcomes
+studentVle <- read_csv("data/studentVle.csv")                  # 10,655,280 rows - daily click summaries per student
+studentAssessment <- read_csv("data/studentAssessment.csv")    # 173,912 rows - assessment scores & submission dates
+studentRegistration <- read_csv("data/studentRegistration.csv") # 32,593 rows - registration & withdrawal dates
+assessments <- read_csv("data/assessments.csv")                # 206 rows - assessment metadata (type, weight, date)
+vle <- read_csv("data/vle.csv")                                # 6,364 rows - VLE activity types & availability
+courses <- read_csv("data/courses.csv")                        # 22 rows - module-presentation metadata (length)
+
+# Quick inspection of key tables ____________________________________________
+glimpse(studentInfo)  # Check demographics and final_result (Pass/Distinction/Fail/Withdrawn)
+glimpse(courses)      # Check module length and presentation codes
+
+
+
+#### STEP 2: EXPLORATORY DATA ANALYSIS (EDA)####
+# ____________________________________________________________________________
+# ____________________________________________________________________________
+# ____________________________________________________________________________
+# ____________________________________________________________________________
+
+# ____________________________________________________________________________
+# Goal: Understand data structure, distributions, and relationships
+# This informs our feature engineering and modeling decisions
+# ____________________________________________________________________________
+
+# Examine target variable: final_result _____________________________________
+# This is what we're trying to predict (Withdrawn = dropout)
+
+studentInfo |>
+  count(final_result) |>
+  mutate(
+    percentage = n / sum(n) * 100,
+    percentage = round(percentage, 1)
+  ) |>
+  arrange(desc(n))
+
+# Key question: What's the dropout rate (Withdrawn)?
+dropout_rate <- studentInfo |>
+  summarise(
+    total_students = n(),
+    withdrawn = sum(final_result == "Withdrawn"),
+    dropout_rate_pct = round(withdrawn / total_students * 100, 1)
+  )
+
+print(dropout_rate)
+
+
+
+
+
+
+# Visualize outcome distribution ____________________________________________
+studentInfo |>
+  count(final_result) |>  # Count how many students in each outcome category
+  ggplot(aes(x = reorder(final_result, n),  # x-axis: final_result categories reordered by count (n)
+             # reorder() sorts bars by height (ascending by default)
+             # so smallest counts appear first (left), largest last (right)
+             y = n,                           # y-axis: the count (n) from count() function above
+             fill = final_result)) +          # fill: color each bar by the final_result category
+  # each outcome gets a different color
+  geom_col() +
+  geom_text(aes(label = n), hjust = -0.2) +
+  coord_flip() +
+  labs(
+    title = "Distribution of Student Outcomes",
+    subtitle = "OULAD Dataset (2013-2014)",
+    x = "Final Result",
+    y = "Number of Students"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+
+
+
+
+
+
+
+# Check for missing data _____________________________________________________
+# Missing data can affect model performance and needs to be handled
+
+missing_summary <- studentInfo |>
+  summarise(across(everything(), ~sum(is.na(.)))) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "missing_count") |>
+  mutate(
+    total_rows = nrow(studentInfo),
+    missing_pct = round(missing_count / total_rows * 100, 1)
+  ) |>
+  filter(missing_count > 0) |>
+  arrange(desc(missing_count))
+
+print(missing_summary)
+
+
+
+
+
+
+
+# Explore demographics by outcome ____________________________________________
+# Do certain demographic groups have higher dropout rates?
+
+# Age band distribution
+studentInfo |>
+  count(age_band, final_result) |>
+  group_by(age_band) |>
+  mutate(
+    total = sum(n),
+    percentage = round(n / total * 100, 1)
+  ) |>
+  ggplot(aes(x = age_band, y = percentage, fill = final_result)) +
+  geom_col(position = "fill") +
+  scale_y_continuous(labels = scales::percent) +
+  labs(
+    title = "Student Outcomes by Age Band",
+    x = "Age Band",
+    y = "Percentage",
+    fill = "Final Result"
+  ) +
+  theme_minimal() +
+  coord_flip()
+
+# Previous attempts - does experience matter?
+studentInfo |>
+  group_by(num_of_prev_attempts) |>
+  summarise(
+    n_students = n(),
+    dropout_rate = mean(final_result == "Withdrawn") * 100
+  ) |>
+  arrange(num_of_prev_attempts)
+
+
+
+
+
+
+
+# Check engagement data availability _________________________________________
+# How many students have VLE interaction data?
+
+students_with_vle <- studentVle |>
+  distinct(id_student) |>
+  nrow()
+
+cat("Students with VLE data:", students_with_vle, "out of", nrow(studentInfo), "\n")
+
+
+
+
+
+
+# Basic engagement statistics ________________________________________________
+# What does engagement look like?
+
+engagement_summary <- studentVle |>
+  group_by(id_student) |>
+  summarise(
+    total_clicks = sum(sum_click),
+    days_active = n_distinct(date),
+    avg_daily_clicks = total_clicks / days_active
+  ) |>
+  summary()
+
+print(engagement_summary)
+
+
+
+
+
+
+# Visualize engagement distribution __________________________________________
+studentVle |>
+  group_by(id_student) |>
+  summarise(total_clicks = sum(sum_click)) |>
+  ggplot(aes(x = total_clicks)) +
+  geom_histogram(bins = 50, fill = "steelblue", alpha = 0.7) +
+  scale_x_log10(labels = scales::comma) +
+  labs(
+    title = "Distribution of Total VLE Clicks per Student",
+    subtitle = "Log scale - shows wide variation in engagement",
+    x = "Total Clicks (log scale)",
+    y = "Number of Students"
+  ) +
+  theme_minimal()
+
+
+
+
+
+
+
+
+# Check assessment data coverage _____________________________________________
+# How many assessments per student?
+
+assessment_coverage <- studentAssessment |>
+  group_by(id_student) |>
+  summarise(
+    n_assessments = n(),
+    avg_score = mean(score, na.rm = TRUE)
+  ) |>
+  summary()
+
+print(assessment_coverage)
+
+
+
+
+
+
+
+# Temporal patterns: When do students withdraw? ______________________________
+# This is crucial for survival analysis because we need to know:
+#   1. The EVENT (withdrawal happened)
+#   2. The TIME until that event occurred
+# This "time-to-event" data is what survival model will analyze
+
+#Join the studentInfo table...
+withdrawal_timing <- studentInfo |>
+  
+  # Join registration data to get withdrawal dates _____________________________
+  #...with the studentRegistration table
+  left_join(
+    studentRegistration,                              # Merge with studentRegistration table
+    by = c("code_module",                            # Match on module code
+           "code_presentation",                       # Match on presentation (semester)
+           "id_student")                              # Match on student ID
+  ) |>                                                # Now we have date_registration and date_unregistration
+  
+  # Keep only students who actually withdrew ___________________________________
+  filter(final_result == "Withdrawn") |>             # Remove Pass/Fail/Distinction students
+  # We only want withdrawn students for this timing analysis
+  
+  # Calculate time from registration to withdrawal _____________________________
+  mutate(
+    time_to_withdrawal_days = 
+      date_unregistration - date_registration,       # Subtract dates to get days elapsed
+    # Both dates are relative to module start
+    # Result: how many days after registration they withdrew
+    
+    time_to_withdrawal_weeks = 
+      time_to_withdrawal_days / 7                    # Convert days to weeks for easier interpretation
+    # Weeks are more meaningful than days for course planning
+  ) |>
+  
+  # Keep only the relevant columns for analysis _________________________________
+  select(
+    id_student,                                       # Student identifier
+    time_to_withdrawal_days,                          # Time until withdrawal (days)
+    time_to_withdrawal_weeks                          # Time until withdrawal (weeks)
+  )                                                   # Drop other columns we don't need
+
+
+
+
+
+
+# Summary statistics
+withdrawal_timing |>
+  summarise(
+    mean_weeks = mean(time_to_withdrawal_weeks, na.rm = TRUE),
+    median_weeks = median(time_to_withdrawal_weeks, na.rm = TRUE),
+    min_weeks = min(time_to_withdrawal_weeks, na.rm = TRUE),
+    max_weeks = max(time_to_withdrawal_weeks, na.rm = TRUE)
+  )
+
+
+
+
+
+
+# Histogram of withdrawal timing
+withdrawal_timing |>
+  ggplot(aes(x = time_to_withdrawal_weeks)) +
+  geom_histogram(bins = 30, fill = "coral", alpha = 0.7) +
+  labs(
+    title = "When Do Students Withdraw?",
+    subtitle = "Distribution of time from registration to withdrawal",
+    x = "Weeks Until Withdrawal",
+    y = "Number of Students"
+  ) +
+  theme_minimal()
+
+
+
+#Histogram with median/mean
+# See the distribution
+withdrawal_timing |>
+  ggplot(aes(x = time_to_withdrawal_weeks)) +
+  geom_histogram(bins = 30) +
+  geom_vline(xintercept = 16.7, color = "blue", linewidth = 1) +  # Median
+  geom_vline(xintercept = 18.4, color = "red", linewidth = 1) +   # Mean
+  annotate("text", x = 16.7, y = Inf, label = "Median", vjust = 2, color = "blue") +
+  annotate("text", x = 18.4, y = Inf, label = "Mean", vjust = 4, color = "red")
+
+
+
+# Check course lengths _______________________________________________________
+
+# Simple view of all course lengths
+courses |>
+  select(code_module, code_presentation, module_presentation_length) |>
+  print(n = Inf)
+
+# Summary statistics of course lengths
+courses |>
+  summarise(
+    min_length = min(module_presentation_length),
+    max_length = max(module_presentation_length),
+    mean_length = mean(module_presentation_length),
+    median_length = median(module_presentation_length)
+  )
+
+# Course length by module
+courses |>
+  group_by(code_module) |>
+  summarise(
+    n_presentations = n(),
+    avg_length = mean(module_presentation_length),
+    min_length = min(module_presentation_length),
+    max_length = max(module_presentation_length)
+  )
+
+
+# Sort by length in descending order (longest courses first) ________________
+courses |>
+  mutate(length_weeks = module_presentation_length / 7) |>
+  select(code_module, code_presentation, module_presentation_length, length_weeks) |>
+  arrange(desc(module_presentation_length)) |>  # Sort longest to shortest
+  print(n = Inf)
+
+
+
+
+
+
+
+# Save key findings for reference ____________________________________________
+# Document what we learned for the research paper
+
+eda_findings <- list(
+  total_students = nrow(studentInfo),
+  dropout_rate = dropout_rate,
+  students_with_vle = students_with_vle,
+  withdrawal_timing_median = median(withdrawal_timing$time_to_withdrawal_weeks, na.rm = TRUE)
+)
+
+saveRDS(eda_findings, "output/eda_findings.rds")
+
+
+
+
+
+
+
+
+
+
+
+
+# Investigate the 132 problematic withdrawal dates ___________________________
+
+problematic_withdrawals <- studentInfo |>
+  left_join(studentRegistration, by = c("code_module", "code_presentation", "id_student")) |>
+  filter(final_result == "Withdrawn") |>
+  mutate(
+    time_to_withdrawal_days = date_unregistration - date_registration,
+    time_to_withdrawal_weeks = time_to_withdrawal_days / 7
+  ) |>
+  filter(is.na(time_to_withdrawal_weeks) | is.infinite(time_to_withdrawal_weeks)) |>
+  select(id_student, code_module, code_presentation, 
+         date_registration, date_unregistration, 
+         time_to_withdrawal_days, time_to_withdrawal_weeks)
+
+# How many problematic cases? ________________________________________________
+nrow(problematic_withdrawals)
+
+# View them __________________________________________________________________
+View(problematic_withdrawals)
+
+# What's the issue? __________________________________________________________
+problematic_withdrawals |>
+  summarise(
+    na_unregistration = sum(is.na(date_unregistration)),
+    na_registration = sum(is.na(date_registration)),
+    negative_time = sum(time_to_withdrawal_days < 0, na.rm = TRUE)
+  )
+
+
+
+# Create clean datasets ______________________________________________________
+
+# For survival analysis: exclude the 132 problematic cases
+survival_data_clean <- studentInfo |>
+  left_join(studentRegistration, by = c("code_module", "code_presentation", "id_student")) |>
+  filter(
+    final_result == "Withdrawn",
+    !is.na(date_registration),
+    !is.na(date_unregistration)
+  ) |>
+  mutate(
+    time_weeks = (date_unregistration - date_registration) / 7,
+    event = 1
+  )
+
+cat("Withdrawn students with valid dates:", nrow(survival_data_clean), "\n")
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# ____________________________________________________________________________
+# STEP 3: Create Base Modeling Dataset
+# ____________________________________________________________________________
+# Goal: Build a foundational dataset with all students and target variables
+# This will be the base we add features to later
+# ____________________________________________________________________________
+
+
+# STEP 3A: Start with student demographics __________________________________
+# Begin with studentInfo - this has all 32,593 students
+
+base_data <- studentInfo
+
+# Quick check: how many students do we have?
+cat("Starting with", nrow(base_data), "students\n")
+
+# Quick check: what columns do we have?
+glimpse(base_data)
+
+
+
+
+
+
+
+# STEP 3B: Add registration dates ___________________________________________
+# Join with studentRegistration to get when students registered/withdrew
+# This gives us the temporal information we need
+
+base_data <- base_data |>
+  left_join(
+    studentRegistration,
+    by = c("code_module", "code_presentation", "id_student")
+  )
+
+# Check: did the join work? Should still have 32,593 rows
+cat("After adding registration data:", nrow(base_data), "students\n")
+
+# Check: what new columns did we get?
+base_data |>
+  select(id_student, final_result, date_registration, date_unregistration) |>
+  head(10)
+
+
+
+
+
+
+
+# STEP 3C: Add course metadata ______________________________________________
+# Join with courses to get module length and other course info
+
+base_data <- base_data |>
+  left_join(
+    courses,
+    by = c("code_module", "code_presentation")
+  )
+
+# Check: did we get the course length?
+cat("After adding course data:", nrow(base_data), "students\n")
+
+# Check: see the new module_presentation_length column
+base_data |>
+  select(code_module, code_presentation, module_presentation_length, final_result) |>
+  head(10)
+
+
+
+
+
+
+
+# STEP 3D: Create classification target variable ____________________________
+# For our classification models, we need a binary "dropped out" variable
+# 1 = Withdrawn (the event we're trying to predict)
+# 0 = Pass/Fail/Distinction (did not drop out)
+
+base_data <- base_data |>
+  mutate(
+    dropped_out = if_else(final_result == "Withdrawn", 1, 0)
+  )
+
+# Check: does this match our EDA?
+base_data |>
+  count(final_result, dropped_out) |>
+  arrange(desc(n))
+
+# Should show:
+# - Pass/Fail/Distinction have dropped_out = 0
+# - Withdrawn has dropped_out = 1
+
+
+
+
+
+
+
+# STEP 3E: Create survival event variable ___________________________________
+# For survival analysis, we need an "event" indicator
+# Same as dropped_out, but we'll use separate name for clarity
+# event = 1 means the event (withdrawal) occurred
+# event = 0 means "censored" (student completed course without withdrawing)
+
+base_data <- base_data |>
+  mutate(
+    event = if_else(final_result == "Withdrawn", 1, 0)
+  )
+
+# Check: should be identical to dropped_out
+base_data |>
+  count(dropped_out, event)  # Should show perfect correspondence
+
+
+
+
+
+
+
+# STEP 3F: Create time variable for survival analysis _______________________
+# Survival analysis needs TIME until event (or censoring)
+# This is more complex, so let's do it step by step
+
+# First,  create time for WITHDRAWN students with valid dates
+#creating the time_weeks variable here:
+# STEP 3F: Create time variable for survival analysis _______________________
+# Survival analysis needs TIME until event (or censoring)
+# We're creating a variable called "time_weeks" that represents:
+#   - For withdrawn students: how long they stayed before withdrawing
+#   - For completed students: how long the course lasted (they survived!)
+# ____________________________________________________________________________
+
+# Add the time_weeks variable to base_data ___________________________________
+base_data <- base_data |>                    # Take base_data and modify it
+  
+  mutate(                                    # mutate() creates/modifies columns
+    
+    time_weeks = case_when(                  # case_when() is like multiple if-else statements
+      # It checks conditions top-to-bottom
+      # Uses the first condition that's TRUE
+      # Creates a new column called "time_weeks"
+      
+      # CASE 1: Withdrawn students with valid dates ___________________________
+      # These are students who dropped out AND we have both dates
+      
+      final_result == "Withdrawn" &          # Condition part 1: student withdrew
+        !is.na(date_registration) &          # AND (!is.na means "not missing")
+        !is.na(date_unregistration) ~        # AND has withdrawal date
+        # ~ means "then do this calculation:"
+        
+        (date_unregistration - date_registration) / 7,
+      # Calculate: withdrawal date minus registration date
+      # This gives days between registration and withdrawal
+      # Divide by 7 to convert days to weeks
+      # Result: how many weeks they stayed enrolled
+      
+      # CASE 2: Completed students (censored observations) ____________________
+      # These students finished the course without withdrawing
+      
+      final_result != "Withdrawn" ~          # If final_result is NOT "Withdrawn"
+        # (so it's Pass, Fail, or Distinction)
+        # ~ means "then do this calculation:"
+        
+        (module_presentation_length - date_registration) / 7,
+      # Calculate: course end minus when they registered
+      # module_presentation_length = total days of course
+      # This gives how long they were enrolled (full course)
+      # Divide by 7 to convert to weeks
+      # These are "censored" - they didn't drop out
+      
+      # CASE 3: Problematic cases (the 132 students) __________________________
+      # Students who withdrew but have missing dates
+      
+      TRUE ~ NA_real_                        # TRUE = catch all remaining cases
+      # ~ means "then assign:"
+      # NA_real_ = missing value (as a number)
+      # These will be filtered out for survival analysis
+    )
+  )
+# Check: how did this work?
+base_data |>
+  group_by(final_result) |>
+  summarise(
+    n_students = n(),
+    n_with_time = sum(!is.na(time_weeks)),
+    n_missing_time = sum(is.na(time_weeks)),
+    median_time = median(time_weeks, na.rm = TRUE),
+    mean_time = mean(time_weeks, na.rm = TRUE)
+  )
+
+# This should show:
+# - Pass/Distinction/Fail: all have time_weeks (full course length)
+# - Withdrawn: most have time_weeks, ~132 are NA (the problematic ones)
+
+
+# STEP 3G: Create subject domain variable ___________________________________
+# STEM vs Social Sciences - might be important predictor
+
+base_data <- base_data |>
+  mutate(
+    subject_domain = if_else(
+      code_module %in% c("CCC", "DDD", "EEE", "FFF"),  # These are STEM
+      "STEM",
+      "Social_Sciences"
+    )
+  )
+
+# Check: how many students in each domain?
+base_data |>
+  count(code_module, subject_domain) |>
+  arrange(subject_domain, code_module)
+
+
+
+
+
+
+# STEP 3H: Create registration timing variable ______________________________
+# When did students register? Early birds vs. late registrants
+
+base_data <- base_data |>
+  mutate(
+    registration_timing = case_when(
+      date_registration < -14 ~ "Very_Early",   # More than 2 weeks before start
+      date_registration < -7 ~ "Early",         # 1-2 weeks before start
+      date_registration < 0 ~ "On_Time",        # Less than 1 week before start
+      TRUE ~ "Late"                              # After course started
+    )
+  )
+
+# Check: how many in each registration category?
+base_data |>
+  count(registration_timing)
+
+
+
+
+
+
+# Check: does registration timing relate to dropout?
+base_data |>
+  group_by(registration_timing) |>
+  summarise(
+    n_students = n(),
+    dropout_rate = mean(dropped_out) * 100
+  ) |>
+  arrange(desc(dropout_rate))
+
+
+
+
+
+
+
+# FINAL INSPECTION: What does our base dataset look like? ___________________
+
+# How many rows and columns?
+cat("\nFinal base_data dimensions:\n")
+cat("Rows:", nrow(base_data), "\n")
+cat("Columns:", ncol(base_data), "\n")
+
+# What columns do we have now?
+cat("\nColumn names:\n")
+names(base_data)
+
+# Summary of key variables
+cat("\nKey variables summary:\n")
+base_data |>
+  summarise(
+    total_students = n(),
+    n_dropped_out = sum(dropped_out),
+    dropout_rate = mean(dropped_out) * 100,
+    n_with_valid_time = sum(!is.na(time_weeks)),
+    n_missing_time = sum(is.na(time_weeks))
+  )
+
+# Show a few example rows
+cat("\nFirst few rows of key variables:\n")
+base_data |>
+  select(id_student, final_result, dropped_out, event, time_weeks, 
+         subject_domain, registration_timing) |>
+  head(10)
+
+
+
+
+
+
+
+# ____________________________________________________________________________
+# STEP 4: Feature Engineering - Week 4 Engagement Features
+# ____________________________________________________________________________
+# Goal: Create behavioral features from first 4 weeks (28 days) of VLE activity
+# These features will predict WHO drops out and WHEN
+# ____________________________________________________________________________
+
+# STEP 4A: Filter to first 4 weeks of data __________________________________
+# We'll use days 0-27 (first 28 days after module officially starts)
+# Note: Negative dates are pre-course access, we'll handle separately
+
+week4_vle <- studentVle |>
+  filter(date >= 0 & date <= 27)  # First 4 weeks only
+
+# Check: how much data do we have?
+cat("Total VLE records in first 4 weeks:", nrow(week4_vle), "\n")
+cat("Students with Week 4 activity:", n_distinct(week4_vle$id_student), "\n")
+
+
+# STEP 4B: Join with VLE table to get activity types ________________________
+# The vle table tells us what type of resource each id_site represents
+# (forum, quiz, resource, homepage, etc.)
+
+week4_vle_enriched <- week4_vle |>
+  left_join(
+    vle |> select(id_site, activity_type),
+    by = "id_site"
+  )
+
+# Check: did we get activity types?
+week4_vle_enriched |>
+  count(activity_type) |>
+  arrange(desc(n))
+
+
+
+
+
+
+
+# STEP 4C: Create overall engagement features _______________________________
+# Transform multiple rows per student into ONE row with summary statistics
+# All features calculated in one step to avoid duplicate columns
+
+week4_engagement_overall <- week4_vle_enriched |>
+  group_by(code_module, code_presentation, id_student) |>
+  summarise(
+    # VOLUME METRICS
+    week4_total_clicks = sum(sum_click),          # Total clicks in first 4 weeks
+    week4_days_active = n_distinct(date),         # Number of unique days logged in
+    
+    # INTENSITY METRICS  
+    week4_avg_daily_clicks = sum(sum_click) / n_distinct(date), # Average clicks per active day
+    
+    # PATTERN METRICS
+    week4_std_clicks = sd(sum_click),       # Variability in clicks (low=consistent, high=sporadic)
+    week4_max_clicks_day = max(sum_click),  # Highest single-day click count
+    
+    # TEMPORAL METRICS
+    week4_first_activity_day = min(date),     # Day of first activity (0-27)
+    week4_last_activity_day = max(date),      # Day of last activity (low=stopped early, high=still active)
+    
+    # RATIO METRICS
+    week4_active_ratio = n_distinct(date) / 28,   # Proportion of days active (0=never, 1=every day)
+    
+    .groups = "drop"
+  )
+
+# Final inspection ___________________________________________________________
+cat("Week 4 features created for", nrow(week4_engagement_overall), "students\n")
+summary(week4_engagement_overall)
+head(week4_engagement_overall, 10)
+
+
+
+
+
+
+
+
+# STEP 4D: Create activity-type specific features ___________________________
+# Break down clicks by type of activity (forum, quiz, resource, etc.)
+
+week4_engagement_by_type <- week4_vle_enriched |>
+  group_by(code_module, code_presentation, id_student, activity_type) |>
+  summarise(
+    clicks = sum(sum_click),
+    .groups = "drop"
+  ) |>
+  pivot_wider(
+    names_from = activity_type,
+    values_from = clicks,
+    values_fill = 0,                               # If no activity, fill with 0
+    names_prefix = "week4_"
+  )
+
+# Check: what activity types did we get?
+glimpse(week4_engagement_by_type)
+
+
+# STEP 4E: Combine all engagement features __________________________________
+# Join overall metrics with activity-specific metrics
+
+week4_features <- week4_engagement_overall |>
+  left_join(
+    week4_engagement_by_type,
+    by = c("code_module", "code_presentation", "id_student")
+  )
+
+# Check: how many features do we have now?
+cat("Week 4 features created:", ncol(week4_features) - 3, "\n")  # -3 for ID columns
+glimpse(week4_features)
+
+
+# STEP 4F: Handle students with NO VLE activity _____________________________
+# Remember: 20% of students (6,519) have NO VLE data at all
+# We need to include them with zeros and a flag
+
+all_students_ids <- base_data |>
+  select(code_module, code_presentation, id_student)
+
+week4_features_complete <- all_students_ids |>
+  left_join(week4_features, by = c("code_module", "code_presentation", "id_student")) |>
+  mutate(
+    # Create flag for students with VLE data
+    has_week4_vle_data = !is.na(week4_total_clicks),
+    
+    # Replace NA with 0 for students with no activity
+    across(starts_with("week4_"), ~replace_na(., 0))
+  )
+
+# Check: did we capture all students?
+cat("Students in base_data:", nrow(all_students_ids), "\n")
+cat("Students in week4_features_complete:", nrow(week4_features_complete), "\n")
+
+# Check: how many have VLE data?
+week4_features_complete |>
+  count(has_week4_vle_data)
+
+
+# STEP 4G: Final inspection __________________________________________________
+# What do our Week 4 features look like?
+
+# Summary statistics
+summary(week4_features_complete)
+
+# View a few examples
+week4_features_complete |>
+  select(id_student, week4_total_clicks, week4_days_active, 
+         week4_avg_daily_clicks, has_week4_vle_data) |>
+  head(20)
+
+# Compare engaged vs non-engaged students
+week4_features_complete |>
+  group_by(has_week4_vle_data) |>
+  summarise(
+    n_students = n(),
+    avg_total_clicks = mean(week4_total_clicks),
+    avg_days_active = mean(week4_days_active)
+  )
+
+
+
+
+
+
+
+
+
+
+# STEP 5: Create Final Modeling Dataset _____________________________________
+# Combine engagement features with demographics and outcomes
+
+modeling_data <- base_data |>
+  left_join(
+    week4_features_complete,
+    by = c("code_module", "code_presentation", "id_student")
+  )
+
+# Inspect ____________________________________________________________________
+cat("Final modeling dataset:\n")
+cat("Rows:", nrow(modeling_data), "\n")
+cat("Columns:", ncol(modeling_data), "\n")
+
+glimpse(modeling_data)
+
+# Check: do we have everything?
+modeling_data |>
+  select(id_student, dropped_out, week4_total_clicks, 
+         has_week4_vle_data, age_band, subject_domain) |>
+  head(10)
+
+
+
+
+
+
+
+
+# Save/Load ____________________________________________________________________
+saveRDS(modeling_data, "output/modeling_data.rds")
+modeling_data <- readRDS("output/modeling_data.rds")
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# ============================================================================
+# STEP 6: Data Preparation for Modeling
+# ============================================================================
+
+# STEP 6A: Handle missing data _______________________________________________
+# Check which variables have missing values
+
+
+modeling_data |>
+  summarise(across(everything(), ~sum(is.na(.)))) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "missing") |>
+  filter(missing > 0) |>
+  arrange(desc(missing))
+
+
+
+
+# STEP 6B: Fix missing values in predictors __________________________________
+# Remove 45 students with missing date_registration (0.14% of data)
+# Fix imd_band with "Unknown" category (want to keep these 1,111 students)
+
+modeling_data <- modeling_data |>
+  filter(!is.na(date_registration)) |>      # Drop 45 students
+  mutate(
+    imd_band = replace_na(imd_band, "Unknown")  # Keep but categorize
+  )
+
+# Check what we have now
+nrow(modeling_data)  # Should be 32,548 (32,593 - 45)
+
+
+# Check: should only have date_unregistration and time_weeks missing now
+modeling_data |>
+  summarise(across(everything(), ~sum(is.na(.)))) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "missing") |>
+  filter(missing > 0)
+
+
+
+
+
+
+# ============================================================================
+# Check for Multicollinearity in RAW Data (BEFORE preprocessing)
+# ============================================================================
+
+# Check numeric variables only (before dummy coding) ________________________
+
+numeric_vars <- modeling_data_clean |>
+  select(
+    # Demographics (numeric)
+    num_of_prev_attempts, studied_credits, date_registration,
+    
+    # Week 4 engagement features (all numeric)
+    starts_with("week4_"),
+    
+    # Has VLE data flag (will convert to numeric)
+    has_week4_vle_data
+  ) |>
+  mutate(has_week4_vle_data = as.integer(has_week4_vle_data))
+
+# Correlation matrix _________________________________________________________
+cor_matrix <- cor(numeric_vars, use = "complete.obs")
+
+# Find highly correlated pairs _______________________________________________
+high_cor <- cor_matrix |>
+  as.data.frame() |>
+  mutate(var1 = rownames(cor_matrix)) |>
+  pivot_longer(-var1, names_to = "var2", values_to = "correlation") |>
+  filter(
+    var1 < var2,                            # Avoid duplicates
+    abs(correlation) > 0.8                  # High correlation
+  ) |>
+  arrange(desc(abs(correlation)))
+
+# View results
+cat("Highly correlated pairs (|r| > 0.8):\n")
+print(high_cor)
+
+
+
+# Remove problematic variables BEFORE modeling _______________________________
+
+modeling_data_clean <- modeling_data_clean |>
+  select(
+    -week4_active_ratio,      # Perfect correlation with week4_days_active
+    -week4_max_clicks_day     # Very high correlation with week4_std_clicks
+  )
+
+
+
+
+
+
+
+# ============================================================================
+# Check for Zero/Near-Zero Variance Predictors
+# ============================================================================
+
+library(caret)
+
+# Check numeric variables ____________________________________________________
+numeric_data <- modeling_data_clean |>
+  select(where(is.numeric)) |>
+  select(-dropped_out)  # Exclude target
+
+# Find near-zero variance predictors
+nzv_check <- nearZeroVar(numeric_data, saveMetrics = TRUE)
+
+# Show problematic variables
+cat("Near-zero variance predictors:\n")
+nzv_check |>
+  filter(nzv == TRUE) |>
+  arrange(desc(percentUnique))
+
+# Show variables with very low variance (< 5% unique values)
+cat("\nLow variance predictors (< 5% unique):\n")
+nzv_check |>
+  filter(percentUnique < 5) |>
+  arrange(percentUnique)
+
+
+# Check categorical variables ________________________________________________
+cat("\nCategorical variable distributions:\n")
+
+modeling_data_clean |>
+  select(where(is.character)) |>
+  select(-final_result) |>  # Exclude outcome variable
+  summary()
+
+
+# Visual check: distribution of week4 activity types ________________________
+modeling_data_clean |>
+  select(starts_with("week4_")) |>
+  select(-week4_total_clicks, -week4_days_active, -week4_avg_daily_clicks) |>
+  pivot_longer(everything(), names_to = "activity", values_to = "clicks") |>
+  group_by(activity) |>
+  summarise(
+    n_zeros = sum(clicks == 0),
+    pct_zeros = round(n_zeros / n() * 100, 1),
+    n_students = n()
+  ) |>
+  arrange(desc(pct_zeros)) |>
+  
+  print(n = Inf)
+
+
+
+
+# Simple summary of each flagged variable ____________________________________
+
+# Get list of nzv variables
+nzv_vars <- nzv_check |> 
+  filter(nzv == TRUE) |> 
+  rownames()
+
+# For each variable, show simple stats
+for(var in nzv_vars) {
+  cat("\n========================================\n")
+  cat(var, "\n")
+  cat("========================================\n")
+  
+  # Count zeros vs non-zeros
+  n_zeros <- sum(modeling_data_clean[[var]] == 0)
+  n_nonzeros <- sum(modeling_data_clean[[var]] > 0)
+  pct_zeros <- round(n_zeros / nrow(modeling_data_clean) * 100, 1)
+  
+  cat("Students with 0 clicks:", n_zeros, "(", pct_zeros, "%)\n")
+  cat("Students with >0 clicks:", n_nonzeros, "(", 100 - pct_zeros, "%)\n")
+  
+  # Show distribution of non-zero values
+  if(n_nonzeros > 0) {
+    non_zero_vals <- modeling_data_clean[[var]][modeling_data_clean[[var]] > 0]
+    cat("\nFor those who used it:\n")
+    cat("  Min:", min(non_zero_vals), "\n")
+    cat("  Median:", median(non_zero_vals), "\n")
+    cat("  Max:", max(non_zero_vals), "\n")
+    cat("  Mean:", round(mean(non_zero_vals), 1), "\n")
+  }
+}
+
+
+
+# Remove truly sparse features (<8% usage) __________________________________
+
+modeling_data_clean <- modeling_data_clean |>
+  select(
+    -week4_dataplus,           # 0.1% usage
+    -week4_sharedsubpage,      # 0.2% usage
+    -week4_questionnaire,      # 2.4% usage
+    -week4_dualpane,           # 3.0% usage
+    -week4_htmlactivity,       # 4.3% usage
+    -week4_ouelluminate        # 5.0% usage
+  )
+
+# Verify what's left
+cat("Columns remaining:", ncol(modeling_data_clean), "\n")
+
+# Check what week4 features remain
+cat("\nRemaining week4 features:\n")
+names(modeling_data_clean)[grepl("week4_", names(modeling_data_clean))]
+
+# Save final version
+saveRDS(modeling_data_clean, "output/modeling_data_clean.rds")
+modeling_data_clean <- readRDS("output/modeling_data_clean.rds")
+
+
+
+
+
+
+
+
+
+
+
+# STEP 6C: Train/Test split __________________________________________________
+# 80/20 split, stratified by dropped_out to maintain class balance
+
+set.seed(123)
+data_split <- initial_split(
+  modeling_data_clean, 
+  prop = 0.80, 
+  strata = dropped_out
+)
+
+train_data <- training(data_split)
+test_data <- testing(data_split)
+
+# Verify the split
+nrow(train_data)   # Should be ~26,038
+nrow(test_data)    # Should be ~6,510
+
+# Check class balance maintained
+train_data |> count(dropped_out) |> mutate(pct = round(n / sum(n) * 100, 1))
+test_data |> count(dropped_out) |> mutate(pct = round(n / sum(n) * 100, 1))
+
+
+
+
+
+
+# STEP 6D: Create preprocessing recipe ________________________________________
+# Define how to transform raw data into model-ready format
+
+lr_recipe <- recipe(dropped_out ~ ., data = train_data) |>
+  # recipe(target ~ predictors, data)
+  # dropped_out is what we predict
+  # . means "use all other variables as predictors"
+  # data = train_data tells recipe what columns exist and their types
+  
+  
+# Convert target to factor FIRST
+  step_mutate(dropped_out = factor(dropped_out, levels = c(1, 0), labels = c("dropout", "complete"))) |>
+  # levels = c(1, 0) makes "dropout" the first/event level
+  
+  
+  step_rm(id_student, code_module, code_presentation, 
+          final_result, date_unregistration, time_weeks, event) |>
+  # Remove variables we don't want in the model:
+  # - IDs (not predictive, just identifiers)
+  # - final_result (this is the original outcome variable, redundant with dropped_out)
+  # - date_unregistration (has NAs, not needed as predictor; data leakage)
+  # - time_weeks (for survival analysis, not classification)
+  # - event (duplicate of dropped_out)
+  
+  step_string2factor(all_nominal_predictors()) |>
+  # Convert text variables (chr) to factors (categorical)
+  # Examples: gender, region, age_band, highest_education
+  # Models need categorical data as factors, not text
+  
+  step_mutate(has_week4_vle_data = as.integer(has_week4_vle_data)) |>  # Convert TRUE/FALSE to 1/0
+  
+  step_dummy(all_nominal_predictors()) |>
+  # Convert categorical variables into dummy variables (0/1)
+  # Example: gender (M/F) becomes gender_M (0 or 1)
+  # Most models need numbers, not categories
+  
+  step_normalize(all_numeric_predictors())
+# Scale numeric variables to mean=0, sd=1
+# Example: week4_total_clicks (range 0-6000) → standardized scale
+# Prevents variables with big numbers from dominating the model
+  
+
+
+# This line SHOWS you what it will do (optional check)
+lr_recipe |> prep() |> bake(new_data = NULL) |> glimpse()
+
+
+
+
+# ============================================================================
+# STEP 6E: Set Up Cross-Validation & Metrics
+# ============================================================================
+
+# Create 5-fold cross-validation _____________________________________________
+# Stratified by dropped_out to maintain class balance in each fold
+
+set.seed(123)
+cv_folds <- vfold_cv(
+  train_data, 
+  v = 5,                    # 5 folds
+  strata = dropped_out      # Maintain 31.1% dropout in each fold
+)
+
+# Check folds
+cv_folds
+
+
+# Define evaluation metrics __________________________________________________
+# Multiple metrics for comprehensive evaluation
+
+cv_metrics <- metric_set(
+  yardstick::accuracy,      # Overall correctness
+  yardstick::roc_auc,       # Area under ROC curve (best for imbalanced classes)
+  yardstick::sensitivity,   # Recall: % of actual dropouts we catch
+  yardstick::specificity,   # % of completers we correctly identify
+  yardstick::precision,     # When we predict dropout, how often correct?
+  yardstick::f_meas         # F1 score: balance of precision and recall
+)
+
+# View what metrics we'll track
+cv_metrics
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# ============================================================================
+# STEP 7: Logistic Regression Model
+# ============================================================================
+
+# STEP 7A: Define the model __________________________________________________
+# Logistic regression for binary classification (baseline model)
+
+lr_model <- logistic_reg() |>
+  set_engine("glm") |>           # Use R's glm() function
+  set_mode("classification")     # Binary classification (not regression)
+
+
+# STEP 7B: Create workflow ___________________________________________________
+# Combine preprocessing recipe + model
+
+lr_workflow <- workflow() |>
+  add_recipe(lr_recipe) |>       # Add preprocessing steps (from Step 6D)
+  add_model(lr_model)            # Add logistic regression model
+
+# View workflow structure
+lr_workflow
+
+
+# STEP 7C: Evaluate with cross-validation ___________________________________
+# Fit model on each CV fold to get honest performance estimate
+
+lr_cv_results <- lr_workflow |>
+  fit_resamples(
+    resamples = cv_folds,        # 5-fold CV from Step 6E
+    metrics = cv_metrics,        # Multiple metrics from Step 6E
+    control = control_resamples(save_pred = TRUE)  # Save predictions for analysis
+  )
+
+# View CV results
+lr_cv_results
+
+
+# STEP 7D: Examine CV performance ___________________________________________
+# Average performance across 5 folds
+
+collect_metrics(lr_cv_results)
+
+# See performance by fold (check consistency)
+lr_cv_results |>
+  collect_metrics(summarize = FALSE) |>
+  group_by(.metric) |>
+  summarise(
+    mean = mean(.estimate),
+    sd = sd(.estimate),
+    min = min(.estimate),
+    max = max(.estimate)
+  )
+
+
+# STEP 7E-F: Fit + Evaluate with custom metrics _____________________________
+
+lr_final_fit <- lr_workflow |>
+  last_fit(
+    split = data_split,
+    metrics = cv_metrics      # Use your custom metric set
+  )
+
+# View all metrics
+collect_metrics(lr_final_fit)
+
+
+
+
+
+# STEP 7G: Threshold Analysis ________________________________________________
+# Find optimal threshold for sensitivity vs specificity tradeoff
+
+# Get predictions with probabilities
+lr_preds <- collect_predictions(lr_final_fit)
+
+# Test multiple thresholds
+thresholds <- seq(0.1, 0.8, by = 0.01)
+
+threshold_results <- map_df(thresholds, ~{
+  lr_preds |>
+    mutate(.pred_class_adj = factor(
+      ifelse(.pred_dropout >= .x, "dropout", "complete"),
+      levels = c("dropout", "complete")
+    )) |>
+    summarise(
+      threshold = .x,
+      sensitivity = yardstick::sensitivity_vec(dropped_out, .pred_class_adj),
+      specificity = yardstick::specificity_vec(dropped_out, .pred_class_adj),
+      precision = yardstick::precision_vec(dropped_out, .pred_class_adj),
+      accuracy = yardstick::accuracy_vec(dropped_out, .pred_class_adj),
+      f_meas = yardstick::f_meas_vec(dropped_out, .pred_class_adj)
+    )
+})
+
+# View results
+threshold_results |>
+  print(n = Inf)
+
+# Visualize the tradeoff
+threshold_results |>
+  filter(.metric %in% c("sensitivity", "specificity", "precision")) |>
+  ggplot(aes(x = threshold, y = .estimate, color = .metric)) +
+  geom_line(size = 1) +
+  geom_vline(xintercept = 0.5, linetype = "dashed", alpha = 0.5) +
+  labs(
+    title = "Threshold Analysis: Sensitivity vs Specificity Tradeoff",
+    x = "Classification Threshold",
+    y = "Metric Value",
+    color = "Metric"
+  ) +
+  theme_minimal()
+
